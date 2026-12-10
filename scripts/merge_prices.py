@@ -24,7 +24,13 @@ def main():
 
     print(f"Found {len(partial_files)} partial files to merge\n")
 
+    # Start from the existing prices so that items a job couldn't fetch this
+    # run (e.g. Steam rate limiting) keep their last known price instead of
+    # disappearing from the site.
     merged = {}
+    if PRICES_PATH.exists():
+        merged = json.loads(PRICES_PATH.read_text()).get("prices", {})
+        print(f"Loaded {len(merged)} existing prices from prices.json")
 
     for path in partial_files:
         data = json.loads(path.read_text())

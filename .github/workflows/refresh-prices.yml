@@ -5,18 +5,25 @@ on:
     - cron: '0 6 * * *'  # 1am EST
   workflow_dispatch:      # allows manual trigger from GitHub Actions UI
 
+# Never run two refreshes at once (they'd double the load on Steam and race
+# each other when pushing prices.json).
+concurrency:
+  group: refresh-prices
+  cancel-in-progress: false
+
 jobs:
 
   # Step 1: read cases.json and output a matrix of indices ─────────────────
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       indices: ${{ steps.get-indices.outputs.indices }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -29,19 +36,26 @@ jobs:
           print('indices=' + json.dumps(list(range(len(cases)))))
           " >> $GITHUB_OUTPUT
 
-  # Step 2: one job per case, all run in parallel ──────────────────────────
+  # Step 2: one job per case, a few at a time ──────────────────────────────
   refresh:
     needs: setup
     runs-on: ubuntu-latest
+    # A case normally takes well under an hour. If Steam is blocking us the
+    # script gives up on its own; this is a backstop so a stuck job can never
+    # again run to GitHub's 6-hour limit.
+    timeout-minutes: 60
     strategy:
       matrix:
         case_index: ${{ fromJson(needs.setup.outputs.indices) }}
       fail-fast: false    # don't cancel other cases if one fails
+      # Running all cases at once from GitHub's shared IPs gets us rate
+      # limited by Steam. Keep only a few jobs hitting it at a time.
+      max-parallel: 3
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -52,7 +66,8 @@ jobs:
         run: python scripts/refresh_prices.py --case-index ${{ matrix.case_index }}
 
       - name: Upload partial prices file
-        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}   # keep whatever was fetched even if the step above failed
+        uses: actions/upload-artifact@v7
         with:
           name: prices-case-${{ matrix.case_index }}
           path: data/prices_case_${{ matrix.case_index }}.json
@@ -61,19 +76,23 @@ jobs:
   # Step 3: merge all partial files and commit prices.json ─────────────────
   merge:
     needs: refresh
+    # Run even if some cases failed or timed out: the cases that finished
+    # still get updated, and the rest keep their previous prices.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: Download all partial price files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: data/
           pattern: prices-case-*
@@ -87,5 +106,11 @@ jobs:
           git config user.name "price-bot"
           git config user.email "price-bot@users.noreply.github.com"
           git add data/prices.json
-          git commit -m "refresh prices" || echo "No changes to commit"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "refresh prices"
+          # The run takes a while; pick up any commits pushed in the meantime.
+          git pull --rebase
           git push

@@ -33,6 +33,25 @@ CURRENCY         = "1"
 STEAM_CUT        = 0.85
 REQUEST_DELAY    = 5.0
 
+# Rate-limit handling: Steam returns HTTP 429 when we request too fast.
+# Retry a few times with increasing waits, then give up on that item.
+# If several items in a row are given up because of rate limiting, Steam is
+# blocking us outright, so stop the case early instead of hanging for hours.
+MAX_RETRIES              = 4
+RETRY_BACKOFF            = [30, 60, 120, 240]  # seconds to wait before each retry
+MAX_CONSECUTIVE_BLOCKED  = 3
+
+
+class RateLimited(Exception):
+    """Raised when Steam keeps rate-limiting after all retries."""
+
+
+class SteamBlocked(Exception):
+    """Raised when too many items in a row were rate-limited."""
+
+
+_consecutive_blocked = 0
+
 WEAR_THRESHOLDS = [
     ("Factory New",    0.00, 0.07),
     ("Minimal Wear",   0.07, 0.15),
@@ -51,6 +70,39 @@ RARITY_RATES = {
 # Steam fetching ────────────────────────────────────────────────────────────
 
 def fetch_lowest_price(client: httpx.Client, market_hash_name: str) -> float | None:
+    """Return the item's lowest price, or None if it has no listing or the
+    request failed. Raises SteamBlocked if Steam keeps rate-limiting us."""
+    global _consecutive_blocked
+
+    try:
+        price = _fetch_with_retries(client, market_hash_name)
+    except RateLimited:
+        _consecutive_blocked += 1
+        print(f"    Still rate limited after {MAX_RETRIES} retries, skipping: {market_hash_name}")
+        if _consecutive_blocked >= MAX_CONSECUTIVE_BLOCKED:
+            raise SteamBlocked(
+                f"{_consecutive_blocked} items in a row were rate limited"
+            )
+        return None
+
+    _consecutive_blocked = 0
+    return price
+
+
+def _fetch_with_retries(client: httpx.Client, market_hash_name: str) -> float | None:
+    for attempt in range(MAX_RETRIES + 1):
+        result = _fetch_once(client, market_hash_name)
+        if result is not RateLimited:
+            return result
+        if attempt < MAX_RETRIES:
+            wait = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
+            print(f"    Rate limited. Waiting {wait} seconds (retry {attempt + 1}/{MAX_RETRIES})...")
+            time.sleep(wait)
+    raise RateLimited(market_hash_name)
+
+
+def _fetch_once(client: httpx.Client, market_hash_name: str):
+    """One request. Returns a price, None, or the RateLimited class as a sentinel."""
     try:
         response = client.get(
             STEAM_MARKET_URL,
@@ -63,9 +115,7 @@ def fetch_lowest_price(client: httpx.Client, market_hash_name: str) -> float | N
         )
 
         if response.status_code == 429:
-            print(f"    Rate limited. Waiting 60 seconds...")
-            time.sleep(60)
-            return fetch_lowest_price(client, market_hash_name)
+            return RateLimited
 
         if response.status_code != 200:
             print(f"    HTTP {response.status_code} for: {market_hash_name}")
@@ -149,7 +199,17 @@ def compute_weighted_price(
 # Process a single case ─────────────────────────────────────────────────────
 
 def process_case(case: dict, client: httpx.Client) -> dict:
-    prices    = {}
+    """Fetch prices for one case. If Steam blocks us part-way, re-raises
+    SteamBlocked carrying the prices fetched so far as its second argument."""
+    prices = {}
+    try:
+        _process_case(case, client, prices)
+    except SteamBlocked as e:
+        raise SteamBlocked(e.args[0], prices) from None
+    return prices
+
+
+def _process_case(case: dict, client: httpx.Client, prices: dict) -> None:
     case_name = case["name"]
     case_hash = case["market_hash_name"]
 
@@ -159,12 +219,17 @@ def process_case(case: dict, client: httpx.Client) -> dict:
 
     # Case price
     print(f"  Fetching case price: {case_hash}")
-    case_price = fetch_lowest_price(client, case_hash)
+    # Without the case price the case can't be priced at all, so a rate limit
+    # here stops the case (with a warning) rather than silently skipping it.
+    try:
+        case_price = _fetch_with_retries(client, case_hash)
+    except RateLimited:
+        raise SteamBlocked("rate limited fetching the case price")
     time.sleep(REQUEST_DELAY)
 
     if case_price is None:
         print(f"  No listing for case, skipping entire case")
-        return prices
+        return
 
     print(f"  Case price: ${case_price:.2f}")
     prices[case_hash] = round(case_price, 6)
@@ -201,8 +266,6 @@ def process_case(case: dict, client: httpx.Client) -> dict:
             else:
                 print(f"  -> No StatTrak listings, skipping")
 
-    return prices
-
 
 # Main ──────────────────────────────────────────────────────────────────────
 
@@ -227,8 +290,15 @@ def main():
 
     with httpx.Client() as client:
         for index in indices:
-            case   = cases[index]
-            prices = process_case(case, client)
+            case = cases[index]
+            try:
+                prices = process_case(case, client)
+            except SteamBlocked as e:
+                prices = e.args[1] if len(e.args) > 1 else {}
+                # Shown as a warning annotation on the GitHub Actions run.
+                print(f"::warning::Steam is rate limiting '{case['name']}' ({e.args[0]}); "
+                      f"stopped early with {len(prices)} prices. "
+                      f"Items not fetched keep their previous price.")
 
             if not prices:
                 print(f"  No prices fetched for {case['name']}, skipping output file")
